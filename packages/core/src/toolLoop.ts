@@ -22,7 +22,8 @@ import { DENIED, gateToolCall, memoryOf } from './approval/approvalGate.ts';
 import type { ConversationApproval } from './approval/approvalGate.ts';
 import { withApprovalInstructions } from './approval/approvalInstructions.ts';
 import { checkApprovalPolicy } from './approval/approvalPolicy.ts';
-import { readChangesData, withChangesDataArgument } from './approval/readOnlyClaim.ts';
+import { namesTool } from './approval/decideApproval.ts';
+import { checkedReadOnly, readChangesData, withChangesDataArgument } from './approval/readOnlyClaim.ts';
 import type { ApprovalMemory } from './approval/approvalMemory.ts';
 import { withUniqueCallIds } from './callIds.ts';
 import { eitherSignal } from './eitherSignal.ts';
@@ -342,41 +343,69 @@ function readCall(run: ConversationRun, asked: ToolCall, offered: ToolDefinition
   return run.options.approval && !refused ? readChangesData(asked, offered) : { call: asked, changesData: false };
 }
 
-// Answers every call of one model answer, so each call keeps its result in the conversation. A stopped
-// conversation runs no further tool. Each call id runs at most once per answer: a later call with the same id reads
-// that it did not run, passes no gate and reaches no hook. A call whose arguments are not an object passes no gate and
-// reaches no hook either. The calls of an answer an earlier run left without results,
-// which the source holds (`resumed`), pass the approval gate as any call does, and the source gives each one's result
-// without running the tool: a resumed call the visitor declines, or whose card expires, has its task cancelled and
-// reads the refusal.
-async function answerToolCalls(run: ConversationRun, calls: ToolCall[], tools: OfferedTools,
+// Whether a call may run beside the reads asked just before it: its tool is labelled read only, the model does not say
+// that this call changes data, and no rule of the site holds that tool back, since a rule that does knows better than
+// the label. The gate lets such a call through at once, so no read runs while a card or the classifier waits.
+function onlyReads(run: ConversationRun, { call, changesData }: ReadCall, offered: ToolDefinition[]): boolean {
+  const heldBack = run.options.approval?.policy.rules?.some((rule) => (
+    rule.effect !== 'allow' && namesTool(rule.tool, call.name)));
+  return !changesData && !heldBack && checkedReadOnly(offered.find((definition) => definition.name === call.name));
+}
+
+// Answers every call of one model answer, so each call keeps its result in the conversation. Calls that only read and
+// follow each other run at the same time, since the model needs all of them before it goes on. Any other call waits
+// for every call before it, and the calls after it wait for it, so an order the model asks for after a lookup never
+// overtakes it. The results keep the order of the calls. The first failure, such as a hook that throws, stops the
+// reads that still run. A stopped conversation runs no further tool. Each call id runs at most once per answer: a
+// later call with the same id reads that it did not run, passes no gate and reaches no hook. A call whose arguments
+// are not an object passes no gate and reaches no hook either. The calls of an answer an earlier run left without
+// results, which the source holds (`resumed`), pass the approval gate as any call does, and the source gives each
+// one's result without running the tool: a resumed call the visitor declines, or whose card expires, has its task
+// cancelled and reads the refusal.
+async function answerToolCalls(given: ConversationRun, calls: ToolCall[], tools: OfferedTools,
   resumed?: ReadonlyMap<string, ResumedWait | null>): Promise<ChatMessage[]> {
+  const failed = new AbortController();
+  const run = { ...given, signal: eitherSignal(given.signal, failed.signal) };
   const { options } = run;
   const count: AnswerCount = { answered: new Set(), ran: 0, limit: options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS };
-  const results: ChatMessage[] = [];
-  for (const asked of calls) {
-    run.signal?.throwIfAborted();
-    const repeated = count.answered.has(asked.id);
-    const refused = refusalOf(asked, tools.definitions, count);
-    count.answered.add(asked.id);
-    const read = readCall(run, asked, tools.definitions, refused !== null);
-    const { call } = read;
-    const approved: Approved = refused ? { refusal: refused } : await approvalOf(run, read, tools, results);
-    const held = repeated ? undefined : resumed?.get(call.id);
-    if ('refusal' in approved) {
-      held?.decline.abort();
-      results.push(approved.refusal);
-      continue;
+  const results: Promise<ChatMessage>[] = [];
+  try {
+    for (const asked of calls) {
+      run.signal.throwIfAborted();
+      const repeated = count.answered.has(asked.id);
+      const refused = refusalOf(asked, tools.definitions, count);
+      count.answered.add(asked.id);
+      const read = readCall(run, asked, tools.definitions, refused !== null);
+      const { call } = read;
+      const waits = !refused && !onlyReads(run, read, tools.definitions);
+      const earlier = waits ? await Promise.all(results) : [];
+      const approved: Approved = refused ? { refusal: refused } : await approvalOf(run, read, tools, earlier);
+      const held = repeated ? undefined : resumed?.get(call.id);
+      if ('refusal' in approved) {
+        held?.decline.abort();
+        results.push(Promise.resolve(approved.refusal));
+        continue;
+      }
+      count.ran += 1;
+      // A refused call never reaches `onToolCall`, so the page opens no paragraph for it, and nor does the guard.
+      run.watch?.toolCalled();
+      const result = runToolCall(tools.source, call, run,
+        { approvalToken: approved.approvalToken, resumed: held?.waited }).then((answered) => {
+        options.guard?.remember([answered]);
+        return answered;
+      });
+      result.catch((error: unknown) => failed.abort(error));
+      results.push(result);
+      if (waits) {
+        await result;
+      }
     }
-    count.ran += 1;
-    // A refused call never reaches `onToolCall`, so the page opens no paragraph for it, and nor does the guard.
-    run.watch?.toolCalled();
-    const result = await runToolCall(tools.source, call, run,
-      { approvalToken: approved.approvalToken, resumed: held?.waited });
-    options.guard?.remember([result]);
-    results.push(result);
+    return await Promise.all(results);
+  } catch (error) {
+    // The turn rejects once every read has stopped, so no hook hears one of them after it.
+    await Promise.allSettled(results);
+    throw error;
   }
-  return results;
 }
 
 // The model's answer with the arguments of each call read once (toolArguments.ts), so the conversation keeps the object
